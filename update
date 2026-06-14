@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 2 ]]; then
+  echo "Usage: $0 <aws-profile> <source-folder>" >&2
+  exit 1
+fi
+
+AWS_PROFILE="$1"
+SITE_SOURCE_INPUT="$2"
+
+cd "$(dirname "$0")"
+
+if [[ ! -d "$SITE_SOURCE_INPUT" ]]; then
+  echo "Error: '$SITE_SOURCE_INPUT' is not a directory" >&2
+  exit 1
+fi
+
+SITE_SOURCE=$(cd "$SITE_SOURCE_INPUT" && pwd)
+
+if [[ -z "$(ls -A "$SITE_SOURCE")" ]]; then
+  echo "Error: source folder '$SITE_SOURCE' is empty" >&2
+  exit 1
+fi
+
+SITE_NAME=$(basename "$SITE_SOURCE" | tr '[:upper:]' '[:lower:]')
+if [[ ! "$SITE_NAME" =~ ^[a-z][a-z0-9-]*$ ]]; then
+  echo "Error: site name '$SITE_NAME' (derived from folder basename) must start with a lowercase letter and contain only [a-z0-9-]" >&2
+  exit 1
+fi
+
+STACK_PREFIX=$(echo "$SITE_NAME" | awk -F- '{out=""; for(i=1;i<=NF;i++){out = out toupper(substr($i,1,1)) substr($i,2)} print out}')
+STACK_NAME="${STACK_PREFIX}StaticWebStack"
+
+export AWS_PROFILE
+
+echo "Querying CloudFormation for $STACK_NAME outputs..."
+BUCKET_NAME=$(aws cloudformation describe-stacks \
+  --stack-name "$STACK_NAME" \
+  --region us-east-2 \
+  --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue" \
+  --output text)
+DISTRIBUTION_ID=$(aws cloudformation describe-stacks \
+  --stack-name "$STACK_NAME" \
+  --region us-east-2 \
+  --query "Stacks[0].Outputs[?OutputKey=='DistributionId'].OutputValue" \
+  --output text)
+
+if [[ -z "$BUCKET_NAME" || "$BUCKET_NAME" == "None" ]]; then
+  echo "Error: could not resolve BucketName from stack '$STACK_NAME'. Has it been deployed?" >&2
+  exit 1
+fi
+if [[ -z "$DISTRIBUTION_ID" || "$DISTRIBUTION_ID" == "None" ]]; then
+  echo "Error: could not resolve DistributionId from stack '$STACK_NAME'. Has it been deployed?" >&2
+  exit 1
+fi
+
+echo "Bucket:        $BUCKET_NAME"
+echo "Distribution:  $DISTRIBUTION_ID"
+echo "Source:        $SITE_SOURCE"
+echo
+
+echo "Syncing $SITE_SOURCE -> s3://$BUCKET_NAME/ ..."
+aws s3 sync "$SITE_SOURCE/" "s3://$BUCKET_NAME/" --delete
+
+echo
+echo "Invalidating CloudFront $DISTRIBUTION_ID /* ..."
+INVALIDATION_ID=$(aws cloudfront create-invalidation \
+  --distribution-id "$DISTRIBUTION_ID" \
+  --paths "/*" \
+  --query "Invalidation.Id" \
+  --output text)
+echo "Invalidation created: $INVALIDATION_ID"
+
+URL=$(aws cloudformation describe-stacks \
+  --stack-name "$STACK_NAME" \
+  --region us-east-2 \
+  --query "Stacks[0].Outputs[?OutputKey=='PrimaryUrl'].OutputValue" \
+  --output text 2>/dev/null || true)
+if [[ -z "$URL" || "$URL" == "None" ]]; then
+  URL=$(aws cloudformation describe-stacks \
+    --stack-name "$STACK_NAME" \
+    --region us-east-2 \
+    --query "Stacks[0].Outputs[?OutputKey=='Url'].OutputValue" \
+    --output text)
+fi
+
+echo
+echo "Site URL: $URL"
