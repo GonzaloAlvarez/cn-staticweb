@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 2 ]]; then
+  echo "Usage: $0 <aws-profile> <source-folder>" >&2
+  exit 1
+fi
+
+AWS_PROFILE="$1"
+SITE_SOURCE_INPUT="$2"
+
+cd "$(dirname "$0")"
+
+if [[ ! -d "$SITE_SOURCE_INPUT" ]]; then
+  echo "Error: '$SITE_SOURCE_INPUT' is not a directory" >&2
+  exit 1
+fi
+
+SITE_SOURCE=$(cd "$SITE_SOURCE_INPUT" && pwd)
+
+if [[ -z "$(ls -A "$SITE_SOURCE")" ]]; then
+  echo "Error: source folder '$SITE_SOURCE' is empty" >&2
+  exit 1
+fi
+
+SITE_NAME=$(basename "$SITE_SOURCE" | tr '[:upper:]' '[:lower:]')
+if [[ ! "$SITE_NAME" =~ ^[a-z][a-z0-9-]*$ ]]; then
+  echo "Error: site name '$SITE_NAME' (derived from folder basename) must start with a lowercase letter and contain only [a-z0-9-]" >&2
+  exit 1
+fi
+
+STACK_PREFIX=$(echo "$SITE_NAME" | awk -F- '{out=""; for(i=1;i<=NF;i++){out = out toupper(substr($i,1,1)) substr($i,2)} print out}')
+STACK_NAME="${STACK_PREFIX}StaticWebStack"
+CERT_STACK_NAME="${STACK_PREFIX}CertStack"
+
+ENV_FILE=".env.${SITE_NAME}"
+CUSTOM_DOMAINS=""
+USE_CLOUDFRONT_DOMAIN="true"
+if [[ -f "$ENV_FILE" ]]; then
+  echo "Sourcing $ENV_FILE"
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+fi
+
+STATE_FILE="state/${SITE_NAME}.json"
+mkdir -p state
+if [[ -f "$STATE_FILE" ]]; then
+  SITE_BUCKET_HASH=$(python3 -c "import json; print(json.load(open('$STATE_FILE'))['bucket_hash'])")
+else
+  SITE_BUCKET_HASH=$(openssl rand -hex 3)
+  python3 -c "import json; json.dump({'bucket_hash':'$SITE_BUCKET_HASH'}, open('$STATE_FILE','w'), indent=2); open('$STATE_FILE','a').write('\n')"
+  echo "Generated new bucket hash for '$SITE_NAME': $SITE_BUCKET_HASH (cached in $STATE_FILE)"
+fi
+
+export AWS_PROFILE
+export SITE_NAME
+export SITE_SOURCE
+export SITE_BUCKET_HASH
+export STACK_NAME
+export CUSTOM_DOMAINS
+
+if ! command -v asdf >/dev/null 2>&1; then
+  if [[ -f "$HOME/.asdf/asdf.sh" ]]; then
+    source "$HOME/.asdf/asdf.sh"
+  elif [[ -f "/opt/homebrew/opt/asdf/libexec/asdf.sh" ]]; then
+    source "/opt/homebrew/opt/asdf/libexec/asdf.sh"
+  elif [[ -f "/usr/local/opt/asdf/libexec/asdf.sh" ]]; then
+    source "/usr/local/opt/asdf/libexec/asdf.sh"
+  else
+    echo "Error: asdf not found. Please install asdf." >&2
+    exit 1
+  fi
+fi
+
+if ! asdf plugin list 2>/dev/null | grep -qx nodejs; then
+  asdf plugin add nodejs
+fi
+
+NODE_VERSION=$(awk '/nodejs/{print $2}' .tool-versions)
+NODE_INSTALLED_BY_SCRIPT=false
+
+if ! asdf list nodejs 2>/dev/null | grep -qx "[ *]*${NODE_VERSION}"; then
+  asdf install nodejs "$NODE_VERSION"
+  NODE_INSTALLED_BY_SCRIPT=true
+fi
+
+NODE_BIN="$(asdf where nodejs "$NODE_VERSION")/bin"
+
+cleanup() {
+  rm -rf .venv .npm
+  if [[ "$NODE_INSTALLED_BY_SCRIPT" == true ]]; then
+    asdf uninstall nodejs "$NODE_VERSION"
+  fi
+}
+trap cleanup EXIT
+
+python3 -m venv .venv
+"$NODE_BIN/npm" install --prefix .npm --silent aws-cdk
+
+source .venv/bin/activate
+
+pip install -r requirements.txt
+
+if [[ -z "${AWS_ACCOUNT_ID:-}" ]]; then
+  echo "Discovering AWS account ID for profile '$AWS_PROFILE'..."
+  AWS_ACCOUNT_ID=$(.venv/bin/python3 -c "import boto3; print(boto3.client('sts').get_caller_identity()['Account'])")
+fi
+export AWS_ACCOUNT_ID
+
+CDK=.npm/node_modules/.bin/cdk
+
+if [[ -n "$CUSTOM_DOMAINS" ]]; then
+  echo
+  echo "Custom domains configured: $CUSTOM_DOMAINS"
+  echo "Running DNS NS pre-flight check (8.8.8.8)..."
+  ANY_APEX_MISSING=false
+  declare -A SEEN_APEX
+  IFS=',' read -r -a DOMAIN_ARR <<<"$CUSTOM_DOMAINS"
+  for fqdn in "${DOMAIN_ARR[@]}"; do
+    fqdn_trimmed="$(echo "$fqdn" | xargs)"
+    [[ -z "$fqdn_trimmed" ]] && continue
+    if [[ "$fqdn_trimmed" =~ ^www\. ]]; then
+      apex="${fqdn_trimmed#www.}"
+    else
+      apex="$fqdn_trimmed"
+    fi
+    if [[ -n "${SEEN_APEX[$apex]:-}" ]]; then continue; fi
+    SEEN_APEX[$apex]=1
+    NS_OUT=$(dig +short NS "$apex" @8.8.8.8 || true)
+    if [[ -z "$NS_OUT" ]]; then
+      echo "  WARN: NS lookup for '$apex' returned no records via 8.8.8.8"
+      ANY_APEX_MISSING=true
+    else
+      echo "  OK:  $apex -> $(echo "$NS_OUT" | tr '\n' ' ')"
+    fi
+  done
+  if [[ "$ANY_APEX_MISSING" == true ]]; then
+    echo
+    echo "One or more apex zones do not yet resolve NS records via 8.8.8.8."
+    echo "ACM DNS validation may hang if NS delegation hasn't propagated."
+    if [[ -t 0 ]]; then
+      read -r -p "Proceed anyway? [y/N] " yn
+      case "$yn" in
+        [yY]|[yY][eE][sS]) ;;
+        *) echo "Aborted."; exit 1 ;;
+      esac
+    else
+      echo "Non-interactive stdin; proceeding (set CUSTOM_DOMAINS='' to skip)."
+    fi
+  fi
+fi
+
+echo "Ensuring CDK is bootstrapped in aws://$AWS_ACCOUNT_ID/us-east-2..."
+$CDK bootstrap "aws://$AWS_ACCOUNT_ID/us-east-2"
+
+if [[ -n "$CUSTOM_DOMAINS" ]]; then
+  echo "Ensuring CDK is bootstrapped in aws://$AWS_ACCOUNT_ID/us-east-1 (for ACM cert)..."
+  $CDK bootstrap "aws://$AWS_ACCOUNT_ID/us-east-1"
+
+  echo "Deploying stacks: $CERT_STACK_NAME, $STACK_NAME (site=$SITE_NAME, source=$SITE_SOURCE)"
+  $CDK deploy "$CERT_STACK_NAME" "$STACK_NAME" --require-approval never
+else
+  echo "Deploying stack: $STACK_NAME (site=$SITE_NAME, source=$SITE_SOURCE)"
+  $CDK deploy "$STACK_NAME" --require-approval never
+fi
+
+CF_URL=$(aws cloudformation describe-stacks \
+  --stack-name "$STACK_NAME" \
+  --region us-east-2 \
+  --query "Stacks[0].Outputs[?OutputKey=='Url'].OutputValue" \
+  --output text)
+
+PRIMARY_URL=""
+if [[ -n "$CUSTOM_DOMAINS" ]]; then
+  PRIMARY_URL=$(aws cloudformation describe-stacks \
+    --stack-name "$STACK_NAME" \
+    --region us-east-2 \
+    --query "Stacks[0].Outputs[?OutputKey=='PrimaryUrl'].OutputValue" \
+    --output text)
+fi
+
+echo
+if [[ -n "$PRIMARY_URL" ]]; then
+  echo "Site URL:       $PRIMARY_URL"
+  if [[ "${USE_CLOUDFRONT_DOMAIN:-true}" == "true" ]]; then
+    echo "CloudFront URL: $CF_URL"
+  fi
+else
+  echo "Site URL: $CF_URL"
+fi
